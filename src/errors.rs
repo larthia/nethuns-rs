@@ -23,3 +23,24 @@ pub enum Error {
     #[error("unknown error")]
     Unknown,
 }
+
+impl Error {
+    #[inline]
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Self::NoPacket => true,
+            #[cfg(feature = "pcap")]
+            Self::Pcap(pcap::Error::TimeoutExpired) => true,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn is_eof(&self) -> bool {
+        match self {
+            #[cfg(feature = "pcap")]
+            Self::Pcap(pcap::Error::NoMorePackets) => true,
+            _ => false,
+        }
+    }
+}

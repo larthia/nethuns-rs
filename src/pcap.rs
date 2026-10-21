@@ -4,6 +4,7 @@
 use std::{
     cell::RefCell,
     fs::File,
+    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -60,6 +61,7 @@ impl FlagsTrait for PcapFlags {}
 // a `MetadataType::Pcap(PcapMeta)` variant to your enum. For now we
 // supply unit `()` and mark conversion as unreachable.
 
+#[derive(Clone, Copy, Debug)]
 pub struct Meta {
     pub timestamp: libc::timeval,
     pub len: u32,
@@ -86,7 +88,7 @@ pub struct PcapContext {
 }
 
 impl PcapContext {
-    fn new(buf_size: usize, buf_count: usize) -> Self {
+    pub fn new(buf_size: usize, buf_count: usize) -> Self {
         let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed) as u32;
         let pool = Arc::new(ArrayQueue::new(buf_count));
 
@@ -147,6 +149,59 @@ pub struct Sock {
 }
 
 impl Sock {
+    pub fn create_with_context(
+        portspec: &str,
+        _queue: Option<usize>,
+        flags: PcapFlags,
+        ctx: PcapContext,
+    ) -> Result<Self> {
+        // Offline path?
+        let path_candidate = portspec.strip_prefix("file:").unwrap_or(portspec);
+        let is_file = portspec.starts_with("file:")
+            || portspec.ends_with(".pcap")
+            || portspec.ends_with(".pcapng")
+            || Path::new(path_candidate).is_file();
+
+        let inner = if is_file {
+            let file = File::open(path_candidate).map_err(|e| {
+                crate::errors::Error::Pcap(pcap::Error::PcapError(e.to_string()))
+            })?;
+
+            // Create reader using pcap-parser's autodetection.
+            // Requires pcap-parser >= 0.16.0 (or 0.17.0) to ensure Send trait on return type.
+            let reader = create_reader(1000000, file).map_err(|e| {
+                crate::errors::Error::Pcap(pcap::Error::PcapError(format!("{:?}", e)))
+            })?;
+
+            PcapInner::Offline(reader)
+        } else {
+            // Live device
+            // Accept both a literal device name or "any".
+            let dev = Device::from(portspec);
+            let mut inactive = Capture::from_device(dev).map_err(crate::errors::Error::from)?;
+            inactive = inactive
+                .promisc(flags.promiscuous)
+                .snaplen(flags.snaplen)
+                .timeout(flags.timeout_ms);
+            if flags.immediate {
+                // not all libpcap builds support immediate mode; ignore if unsupported
+                inactive = inactive.immediate_mode(true);
+            }
+            let mut cap = inactive.open().map_err(crate::errors::Error::from)?;
+
+            if let Some(expr) = flags.filter.as_deref() {
+                // Optimize=true, netmask=0 lets libpcap query it
+                cap.filter(expr, true).map_err(crate::errors::Error::from)?;
+            }
+
+            PcapInner::Live(cap)
+        };
+
+        let inner = RefCell::new(inner);
+
+        Ok(Self { ctx, inner })
+    }
+
     fn next_packet<'a>(
         cap: &'a mut Capture<Active>,
     ) -> std::result::Result<Packet<'a>, pcap::Error> {
@@ -279,29 +334,39 @@ impl Socket for Sock {
             let buf = vec![0u8; ctx.buf_capacity].into_boxed_slice();
             Box::into_raw(buf) as *mut u8
         };
+        let buf_desc = BufferDesc(ptr as usize);
 
         // 2. Read packet from pcap directly into buffer
         // SAFETY: We own the buffer `ptr`.
-        let (len, meta) = unsafe {
+        let res = unsafe {
             let slice = std::slice::from_raw_parts_mut(ptr, ctx.buf_capacity);
             match &mut *inner {
-                PcapInner::Live(cap) => {
-                    let pkt = Self::next_packet(cap).map_err(crate::errors::Error::from)?;
-                    let meta = Meta {
-                        timestamp: pkt.header.ts,
-                        len: pkt.header.len,
-                        caplen: pkt.header.caplen,
-                    };
-                    let copy_len = std::cmp::min(pkt.data.len(), slice.len());
-                    slice[..copy_len].copy_from_slice(&pkt.data[..copy_len]);
-                    (copy_len as u32, meta)
-                }
-                PcapInner::Offline(reader) => Self::next_packet_offline(reader, slice)?,
+                PcapInner::Live(cap) => match Self::next_packet(cap) {
+                    Ok(pkt) => {
+                        let meta = Meta {
+                            timestamp: pkt.header.ts,
+                            len: pkt.header.len,
+                            caplen: pkt.header.caplen,
+                        };
+                        let copy_len = std::cmp::min(pkt.data.len(), slice.len());
+                        slice[..copy_len].copy_from_slice(&pkt.data[..copy_len]);
+                        Ok((copy_len as u32, meta))
+                    }
+                    Err(e) => Err(crate::errors::Error::from(e)),
+                },
+                PcapInner::Offline(reader) => Self::next_packet_offline(reader, slice),
+            }
+        };
+
+        let (len, meta) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                ctx.release(buf_desc);
+                return Err(e);
             }
         };
 
         // 3. Create Token
-        let buf_desc = BufferDesc(ptr as usize);
         let token = Token::new(buf_desc, ctx.pool_id(), len);
 
         Ok((token, meta))
@@ -321,53 +386,9 @@ impl Socket for Sock {
         // libpcap doesn't buffer sends in a way we can flush here; no-op.
     }
 
-    fn create(portspec: &str, _queue: Option<usize>, flags: Self::Flags) -> Result<Self> {
+    fn create(portspec: &str, queue: Option<usize>, flags: Self::Flags) -> Result<Self> {
         let ctx = PcapContext::new(flags.buffer_size, flags.buffer_count);
-
-        // Offline path?
-        let is_file = portspec.starts_with("file:")
-            || portspec.ends_with(".pcap")
-            || portspec.ends_with(".pcapng");
-
-        let inner = if is_file {
-            let path = portspec.strip_prefix("file:").unwrap_or(portspec);
-            let file = File::open(path).map_err(|e| {
-                crate::errors::Error::Pcap(pcap::Error::PcapError(e.to_string()))
-            })?;
-
-            // Create reader using pcap-parser's autodetection.
-            // Requires pcap-parser >= 0.16.0 (or 0.17.0) to ensure Send trait on return type.
-            let reader = create_reader(1000000, file).map_err(|e| {
-                crate::errors::Error::Pcap(pcap::Error::PcapError(format!("{:?}", e)))
-            })?;
-
-            PcapInner::Offline(reader)
-        } else {
-            // Live device
-            // Accept both a literal device name or "any".
-            let dev = Device::from(portspec);
-            let mut inactive = Capture::from_device(dev).map_err(crate::errors::Error::from)?;
-            inactive = inactive
-                .promisc(flags.promiscuous)
-                .snaplen(flags.snaplen)
-                .timeout(flags.timeout_ms);
-            if flags.immediate {
-                // not all libpcap builds support immediate mode; ignore if unsupported
-                inactive = inactive.immediate_mode(true);
-            }
-            let mut cap = inactive.open().map_err(crate::errors::Error::from)?;
-
-            if let Some(expr) = flags.filter.as_deref() {
-                // Optimize=true, netmask=0 lets libpcap query it
-                cap.filter(expr, true).map_err(crate::errors::Error::from)?;
-            }
-
-            PcapInner::Live(cap)
-        };
-
-        let inner = RefCell::new(inner);
-
-        Ok(Self { ctx, inner })
+        Self::create_with_context(portspec, queue, flags, ctx)
     }
 
     fn context(&self) -> &Self::Context {
