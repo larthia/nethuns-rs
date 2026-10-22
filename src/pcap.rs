@@ -107,6 +107,21 @@ impl PcapContext {
     }
 }
 
+impl Drop for PcapContext {
+    fn drop(&mut self) {
+        if let Some(pool) = Arc::get_mut(&mut self.pool) {
+            while let Some(ptr) = pool.pop() {
+                unsafe {
+                    let _ = Box::from_raw(std::slice::from_raw_parts_mut(
+                        ptr as *mut u8,
+                        self.buf_capacity,
+                    ));
+                }
+            }
+        }
+    }
+}
+
 impl Context for PcapContext {
     fn pool_id(&self) -> u32 {
         self.pool_id
