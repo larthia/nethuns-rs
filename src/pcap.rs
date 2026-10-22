@@ -233,7 +233,7 @@ impl Sock {
                     match block {
                         PcapBlockOwned::Legacy(packet) => {
                             let len = packet.origlen;
-                            let caplen = packet.data.len() as u32;
+                            let caplen = packet.caplen.min(packet.data.len() as u32);
                             let copy_len = std::cmp::min(caplen as usize, buffer.len());
                             buffer[..copy_len].copy_from_slice(&packet.data[..copy_len]);
 
@@ -252,7 +252,7 @@ impl Sock {
                             match block {
                                 pcap_parser::Block::EnhancedPacket(packet) => {
                                     let len = packet.origlen;
-                                    let caplen = packet.data.len() as u32;
+                                    let caplen = packet.caplen.min(packet.data.len() as u32);
                                     let copy_len = std::cmp::min(caplen as usize, buffer.len());
                                     buffer[..copy_len].copy_from_slice(&packet.data[..copy_len]);
 
