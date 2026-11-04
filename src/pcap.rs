@@ -13,7 +13,8 @@ use std::{
 
 use crossbeam_queue::ArrayQueue;
 use pcap::{Active, Capture, Device, Packet};
-use pcap_parser::{create_reader, traits::PcapReaderIterator, PcapBlockOwned, PcapError};
+use pcap_parser::{OptionCode, PcapBlockOwned, PcapError, create_reader, traits::PcapReaderIterator};
+use smol_str::SmolStr;
 
 use crate::api::{
     BufferDesc, Context, Flags as FlagsTrait, Metadata, MetadataType, Result, Socket, Token,
@@ -61,11 +62,12 @@ impl FlagsTrait for PcapFlags {}
 // a `MetadataType::Pcap(PcapMeta)` variant to your enum. For now we
 // supply unit `()` and mark conversion as unreachable.
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Meta {
     pub timestamp: libc::timeval,
     pub len: u32,
     pub caplen: u32,
+    pub comment: Option<SmolStr>,
 }
 
 impl Metadata for Meta {
@@ -244,6 +246,7 @@ impl Sock {
                                 },
                                 len,
                                 caplen,
+                                comment: None,
                             };
                             reader.consume(offset);
                             return Ok((copy_len as u32, meta));
@@ -270,6 +273,15 @@ impl Sock {
                                         ((raw_ts / 1_000_000_000) as i64, ((raw_ts % 1_000_000_000) / 1000) as i32)
                                     };
 
+                                    let comment = packet
+                                        .options
+                                        .iter()
+                                        .find(|opt| opt.code == OptionCode::Comment)
+                                        .and_then(|opt| opt.as_str().ok())
+                                        .map(|s| s.trim_end_matches('\0'))
+                                        .filter(|s| !s.is_empty())
+                                        .map(SmolStr::new);
+
                                     let meta = Meta {
                                         timestamp: libc::timeval {
                                             tv_sec,
@@ -277,6 +289,7 @@ impl Sock {
                                         },
                                         len,
                                         caplen,
+                                        comment,
                                     };
                                     reader.consume(offset);
                                     return Ok((copy_len as u32, meta));
@@ -294,6 +307,7 @@ impl Sock {
                                         },
                                         len,
                                         caplen,
+                                        comment: None,
                                     };
                                     reader.consume(offset);
                                     return Ok((copy_len as u32, meta));
@@ -362,6 +376,7 @@ impl Socket for Sock {
                             timestamp: pkt.header.ts,
                             len: pkt.header.len,
                             caplen: pkt.header.caplen,
+                            comment: None,
                         };
                         let copy_len = std::cmp::min(pkt.data.len(), slice.len());
                         slice[..copy_len].copy_from_slice(&pkt.data[..copy_len]);
@@ -408,5 +423,86 @@ impl Socket for Sock {
 
     fn context(&self) -> &Self::Context {
         &self.ctx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_pcapng_epb(buf: &mut Vec<u8>, ts: u64, data: &[u8], comment: Option<&str>) {
+        let caplen = data.len() as u32;
+        let padded_data_len = (caplen as usize + 3) & !3;
+
+        let mut opts = Vec::new();
+        if let Some(c) = comment {
+            let c_bytes = c.as_bytes();
+            let c_len = c_bytes.len() as u16;
+            let padded_c_len = (c_bytes.len() + 3) & !3;
+            opts.extend_from_slice(&1u16.to_le_bytes()); // opt_comment = 1
+            opts.extend_from_slice(&c_len.to_le_bytes());
+            opts.extend_from_slice(c_bytes);
+            opts.resize(4 + padded_c_len, 0);
+            // opt_endofopt = 0
+            opts.extend_from_slice(&0u16.to_le_bytes());
+            opts.extend_from_slice(&0u16.to_le_bytes());
+        }
+
+        let block_len = (32 + padded_data_len + opts.len()) as u32;
+        buf.extend_from_slice(&0x0000_0006u32.to_le_bytes()); // EPB magic
+        buf.extend_from_slice(&block_len.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // interface_id = 0
+        buf.extend_from_slice(&((ts >> 32) as u32).to_le_bytes());
+        buf.extend_from_slice(&(ts as u32).to_le_bytes());
+        buf.extend_from_slice(&caplen.to_le_bytes());
+        buf.extend_from_slice(&caplen.to_le_bytes());
+        let start = buf.len();
+        buf.extend_from_slice(data);
+        buf.resize(start + padded_data_len, 0);
+        buf.extend_from_slice(&opts);
+        buf.extend_from_slice(&block_len.to_le_bytes());
+    }
+
+    #[test]
+    fn test_pcapng_packet_comment_reading() {
+        let mut pcapng = Vec::new();
+        // Section Header Block (SHB, 28 bytes)
+        pcapng.extend_from_slice(&0x0A0D_0D0Au32.to_le_bytes());
+        pcapng.extend_from_slice(&28u32.to_le_bytes());
+        pcapng.extend_from_slice(&0x1A2B_3C4Du32.to_le_bytes());
+        pcapng.extend_from_slice(&1u16.to_le_bytes());
+        pcapng.extend_from_slice(&0u16.to_le_bytes());
+        pcapng.extend_from_slice(&(-1i64).to_le_bytes());
+        pcapng.extend_from_slice(&28u32.to_le_bytes());
+
+        // Interface Description Block (IDB, 20 bytes, LinkType Ethernet = 1)
+        pcapng.extend_from_slice(&0x0000_0001u32.to_le_bytes());
+        pcapng.extend_from_slice(&20u32.to_le_bytes());
+        pcapng.extend_from_slice(&1u16.to_le_bytes());
+        pcapng.extend_from_slice(&0u16.to_le_bytes());
+        pcapng.extend_from_slice(&65535u32.to_le_bytes());
+        pcapng.extend_from_slice(&20u32.to_le_bytes());
+
+        write_pcapng_epb(&mut pcapng, 1_700_000_000_000_000, b"pkt1-payload", Some("malware:styx-ek"));
+        write_pcapng_epb(&mut pcapng, 1_700_000_000_001_000, b"pkt2-payload", None);
+
+        let path = std::env::temp_dir().join(format!("nethuns_test_{}.pcapng", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&pcapng).unwrap();
+        }
+
+        let sock = Sock::create(path.to_str().unwrap(), None, PcapFlags::default()).unwrap();
+
+        let (p1, m1) = sock.recv().unwrap();
+        assert_eq!(&*p1, b"pkt1-payload");
+        assert_eq!(m1.comment.as_deref(), Some("malware:styx-ek"));
+
+        let (p2, m2) = sock.recv().unwrap();
+        assert_eq!(&*p2, b"pkt2-payload");
+        assert_eq!(m2.comment, None);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
