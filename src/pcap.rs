@@ -241,8 +241,8 @@ impl Sock {
 
                             let meta = Meta {
                                 timestamp: libc::timeval {
-                                    tv_sec: packet.ts_sec as i64,
-                                    tv_usec: packet.ts_usec as i32,
+                                    tv_sec: packet.ts_sec as libc::time_t,
+                                    tv_usec: packet.ts_usec as libc::suseconds_t,
                                 },
                                 len,
                                 caplen,
@@ -260,17 +260,23 @@ impl Sock {
                                     buffer[..copy_len].copy_from_slice(&packet.data[..copy_len]);
 
                                     let raw_ts = (packet.ts_high as u64) << 32 | (packet.ts_low as u64);
-                                    
+
                                     // Try to determine if timestamp is microseconds or nanoseconds.
                                     // Modern timestamps (e.g. 2024) in microseconds are ~1.7e15
                                     // In nanoseconds they are ~1.7e18
                                     // We use a threshold of 1e16 to distinguish.
                                     let (tv_sec, tv_usec) = if raw_ts < 10_000_000_000_000_000 {
                                         // Microseconds
-                                        ((raw_ts / 1_000_000) as i64, (raw_ts % 1_000_000) as i32)
+                                        (
+                                            (raw_ts / 1_000_000) as libc::time_t,
+                                            (raw_ts % 1_000_000) as libc::suseconds_t,
+                                        )
                                     } else {
                                         // Nanoseconds
-                                        ((raw_ts / 1_000_000_000) as i64, ((raw_ts % 1_000_000_000) / 1000) as i32)
+                                        (
+                                            (raw_ts / 1_000_000_000) as libc::time_t,
+                                            ((raw_ts % 1_000_000_000) / 1000) as libc::suseconds_t,
+                                        )
                                     };
 
                                     let comment = packet
@@ -285,7 +291,7 @@ impl Sock {
                                     let meta = Meta {
                                         timestamp: libc::timeval {
                                             tv_sec,
-                                            tv_usec: tv_usec as _,
+                                            tv_usec,
                                         },
                                         len,
                                         caplen,
@@ -296,7 +302,7 @@ impl Sock {
                                 }
                                 pcap_parser::Block::SimplePacket(packet) => {
                                     let len = packet.origlen;
-                                    let caplen = packet.data.len() as u32;
+                                    let caplen = packet.origlen.min(packet.data.len() as u32);
                                     let copy_len = std::cmp::min(caplen as usize, buffer.len());
                                     buffer[..copy_len].copy_from_slice(&packet.data[..copy_len]);
 
