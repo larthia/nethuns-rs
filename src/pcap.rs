@@ -68,6 +68,7 @@ pub struct Meta {
     pub len: u32,
     pub caplen: u32,
     pub comment: Option<SmolStr>,
+    pub link_type: Option<u32>,
 }
 
 impl Metadata for Meta {
@@ -155,9 +156,18 @@ impl Context for PcapContext {
 
 /// -------- Socket -------------------------------------------------------------------
 
+struct OfflineReader {
+    reader: Box<dyn PcapReaderIterator + Send>,
+    legacy_link_type: Option<u32>,
+    ng_interfaces: Vec<u32>,
+}
+
 enum PcapInner {
-    Live(Capture<Active>),
-    Offline(Box<dyn PcapReaderIterator + Send>),
+    Live {
+        cap: Capture<Active>,
+        link_type: Option<u32>,
+    },
+    Offline(OfflineReader),
 }
 
 pub struct Sock {
@@ -190,7 +200,11 @@ impl Sock {
                 crate::errors::Error::Pcap(pcap::Error::PcapError(format!("{:?}", e)))
             })?;
 
-            PcapInner::Offline(reader)
+            PcapInner::Offline(OfflineReader {
+                reader,
+                legacy_link_type: None,
+                ng_interfaces: Vec::new(),
+            })
         } else {
             // Live device
             // Accept both a literal device name or "any".
@@ -211,7 +225,8 @@ impl Sock {
                 cap.filter(expr, true).map_err(crate::errors::Error::from)?;
             }
 
-            PcapInner::Live(cap)
+            let link_type = u32::try_from(cap.get_datalink().0).ok();
+            PcapInner::Live { cap, link_type }
         };
 
         let inner = RefCell::new(inner);
@@ -226,11 +241,11 @@ impl Sock {
     }
 
     fn next_packet_offline(
-        reader: &mut Box<dyn PcapReaderIterator + Send>,
+        offline: &mut OfflineReader,
         buffer: &mut [u8],
     ) -> std::result::Result<(u32, Meta), crate::errors::Error> {
         loop {
-            match reader.next() {
+            match offline.reader.next() {
                 Ok((offset, block)) => {
                     match block {
                         PcapBlockOwned::Legacy(packet) => {
@@ -247,12 +262,23 @@ impl Sock {
                                 len,
                                 caplen,
                                 comment: None,
+                                link_type: offline.legacy_link_type,
                             };
-                            reader.consume(offset);
+                            offline.reader.consume(offset);
                             return Ok((copy_len as u32, meta));
                         }
                         PcapBlockOwned::NG(block) => {
                             match block {
+                                pcap_parser::Block::SectionHeader(_) => {
+                                    offline.ng_interfaces.clear();
+                                    offline.reader.consume(offset);
+                                    continue;
+                                }
+                                pcap_parser::Block::InterfaceDescription(idb) => {
+                                    offline.ng_interfaces.push(idb.linktype.0 as u32);
+                                    offline.reader.consume(offset);
+                                    continue;
+                                }
                                 pcap_parser::Block::EnhancedPacket(packet) => {
                                     let len = packet.origlen;
                                     let caplen = packet.caplen.min(packet.data.len() as u32);
@@ -288,6 +314,9 @@ impl Sock {
                                         .filter(|s| !s.is_empty())
                                         .map(SmolStr::new);
 
+                                    let link_type =
+                                        offline.ng_interfaces.get(packet.if_id as usize).copied();
+
                                     let meta = Meta {
                                         timestamp: libc::timeval {
                                             tv_sec,
@@ -296,8 +325,9 @@ impl Sock {
                                         len,
                                         caplen,
                                         comment,
+                                        link_type,
                                     };
-                                    reader.consume(offset);
+                                    offline.reader.consume(offset);
                                     return Ok((copy_len as u32, meta));
                                 }
                                 pcap_parser::Block::SimplePacket(packet) => {
@@ -305,6 +335,8 @@ impl Sock {
                                     let caplen = packet.origlen.min(packet.data.len() as u32);
                                     let copy_len = std::cmp::min(caplen as usize, buffer.len());
                                     buffer[..copy_len].copy_from_slice(&packet.data[..copy_len]);
+
+                                    let link_type = offline.ng_interfaces.first().copied();
 
                                     let meta = Meta {
                                         timestamp: libc::timeval {
@@ -314,19 +346,21 @@ impl Sock {
                                         len,
                                         caplen,
                                         comment: None,
+                                        link_type,
                                     };
-                                    reader.consume(offset);
+                                    offline.reader.consume(offset);
                                     return Ok((copy_len as u32, meta));
                                 }
                                 _ => {
-                                    // Skip other blocks (headers, interfaces, stats)
-                                    reader.consume(offset);
+                                    // Skip other blocks (stats, name resolution, etc.)
+                                    offline.reader.consume(offset);
                                     continue;
                                 }
                             }
                         }
-                        PcapBlockOwned::LegacyHeader(_) => {
-                            reader.consume(offset);
+                        PcapBlockOwned::LegacyHeader(hdr) => {
+                            offline.legacy_link_type = u32::try_from(hdr.network.0).ok();
+                            offline.reader.consume(offset);
                             continue;
                         }
                     }
@@ -335,7 +369,7 @@ impl Sock {
                     return Err(crate::errors::Error::Pcap(pcap::Error::NoMorePackets));
                 }
                 Err(PcapError::Incomplete(_)) => {
-                    reader.refill().map_err(|e| {
+                    offline.reader.refill().map_err(|e| {
                         crate::errors::Error::Pcap(pcap::Error::PcapError(format!("{:?}", e)))
                     })?;
                     continue;
@@ -376,13 +410,14 @@ impl Socket for Sock {
         let res = unsafe {
             let slice = std::slice::from_raw_parts_mut(ptr, ctx.buf_capacity);
             match &mut *inner {
-                PcapInner::Live(cap) => match Self::next_packet(cap) {
+                PcapInner::Live { cap, link_type } => match Self::next_packet(cap) {
                     Ok(pkt) => {
                         let meta = Meta {
                             timestamp: pkt.header.ts,
                             len: pkt.header.len,
                             caplen: pkt.header.caplen,
                             comment: None,
+                            link_type: *link_type,
                         };
                         let copy_len = std::cmp::min(pkt.data.len(), slice.len());
                         slice[..copy_len].copy_from_slice(&pkt.data[..copy_len]);
@@ -390,7 +425,7 @@ impl Socket for Sock {
                     }
                     Err(e) => Err(crate::errors::Error::from(e)),
                 },
-                PcapInner::Offline(reader) => Self::next_packet_offline(reader, slice),
+                PcapInner::Offline(offline) => Self::next_packet_offline(offline, slice),
             }
         };
 
@@ -410,7 +445,9 @@ impl Socket for Sock {
 
     fn send(&self, packet: &[u8]) -> Result<()> {
         match &mut *self.inner.borrow_mut() {
-            PcapInner::Live(cap) => cap.sendpacket(packet).map_err(crate::errors::Error::from),
+            PcapInner::Live { cap, .. } => {
+                cap.sendpacket(packet).map_err(crate::errors::Error::from)
+            }
             PcapInner::Offline(_) => {
                 // Err(err_str("pcap offline captures cannot send packets")),
                 panic!("pcap offline captures cannot send packets")
@@ -437,7 +474,34 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn write_pcapng_epb(buf: &mut Vec<u8>, ts: u64, data: &[u8], comment: Option<&str>) {
+    fn write_pcapng_shb(buf: &mut Vec<u8>) {
+        // Section Header Block (SHB, 28 bytes)
+        buf.extend_from_slice(&0x0A0D_0D0Au32.to_le_bytes());
+        buf.extend_from_slice(&28u32.to_le_bytes());
+        buf.extend_from_slice(&0x1A2B_3C4Du32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&(-1i64).to_le_bytes());
+        buf.extend_from_slice(&28u32.to_le_bytes());
+    }
+
+    fn write_pcapng_idb(buf: &mut Vec<u8>, link_type: u16) {
+        // Interface Description Block (IDB, 20 bytes)
+        buf.extend_from_slice(&0x0000_0001u32.to_le_bytes());
+        buf.extend_from_slice(&20u32.to_le_bytes());
+        buf.extend_from_slice(&link_type.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&65535u32.to_le_bytes());
+        buf.extend_from_slice(&20u32.to_le_bytes());
+    }
+
+    fn write_pcapng_epb_if(
+        buf: &mut Vec<u8>,
+        if_id: u32,
+        ts: u64,
+        data: &[u8],
+        comment: Option<&str>,
+    ) {
         let caplen = data.len() as u32;
         let padded_data_len = (caplen as usize + 3) & !3;
 
@@ -458,7 +522,7 @@ mod tests {
         let block_len = (32 + padded_data_len + opts.len()) as u32;
         buf.extend_from_slice(&0x0000_0006u32.to_le_bytes()); // EPB magic
         buf.extend_from_slice(&block_len.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes()); // interface_id = 0
+        buf.extend_from_slice(&if_id.to_le_bytes());
         buf.extend_from_slice(&((ts >> 32) as u32).to_le_bytes());
         buf.extend_from_slice(&(ts as u32).to_le_bytes());
         buf.extend_from_slice(&caplen.to_le_bytes());
@@ -470,25 +534,28 @@ mod tests {
         buf.extend_from_slice(&block_len.to_le_bytes());
     }
 
+    fn write_pcapng_spb(buf: &mut Vec<u8>, data: &[u8]) {
+        let origlen = data.len() as u32;
+        let padded_data_len = (origlen as usize + 3) & !3;
+        let block_len = (16 + padded_data_len) as u32;
+        buf.extend_from_slice(&0x0000_0003u32.to_le_bytes()); // SPB magic
+        buf.extend_from_slice(&block_len.to_le_bytes());
+        buf.extend_from_slice(&origlen.to_le_bytes());
+        let start = buf.len();
+        buf.extend_from_slice(data);
+        buf.resize(start + padded_data_len, 0);
+        buf.extend_from_slice(&block_len.to_le_bytes());
+    }
+
+    fn write_pcapng_epb(buf: &mut Vec<u8>, ts: u64, data: &[u8], comment: Option<&str>) {
+        write_pcapng_epb_if(buf, 0, ts, data, comment);
+    }
+
     #[test]
     fn test_pcapng_packet_comment_reading() {
         let mut pcapng = Vec::new();
-        // Section Header Block (SHB, 28 bytes)
-        pcapng.extend_from_slice(&0x0A0D_0D0Au32.to_le_bytes());
-        pcapng.extend_from_slice(&28u32.to_le_bytes());
-        pcapng.extend_from_slice(&0x1A2B_3C4Du32.to_le_bytes());
-        pcapng.extend_from_slice(&1u16.to_le_bytes());
-        pcapng.extend_from_slice(&0u16.to_le_bytes());
-        pcapng.extend_from_slice(&(-1i64).to_le_bytes());
-        pcapng.extend_from_slice(&28u32.to_le_bytes());
-
-        // Interface Description Block (IDB, 20 bytes, LinkType Ethernet = 1)
-        pcapng.extend_from_slice(&0x0000_0001u32.to_le_bytes());
-        pcapng.extend_from_slice(&20u32.to_le_bytes());
-        pcapng.extend_from_slice(&1u16.to_le_bytes());
-        pcapng.extend_from_slice(&0u16.to_le_bytes());
-        pcapng.extend_from_slice(&65535u32.to_le_bytes());
-        pcapng.extend_from_slice(&20u32.to_le_bytes());
+        write_pcapng_shb(&mut pcapng);
+        write_pcapng_idb(&mut pcapng, 1); // DLT_EN10MB
 
         write_pcapng_epb(&mut pcapng, 1_700_000_000_000_000, b"pkt1-payload", Some("malware:styx-ek"));
         write_pcapng_epb(&mut pcapng, 1_700_000_000_001_000, b"pkt2-payload", None);
@@ -504,11 +571,105 @@ mod tests {
         let (p1, m1) = sock.recv().unwrap();
         assert_eq!(&*p1, b"pkt1-payload");
         assert_eq!(m1.comment.as_deref(), Some("malware:styx-ek"));
+        assert_eq!(m1.link_type, Some(1));
 
         let (p2, m2) = sock.recv().unwrap();
         assert_eq!(&*p2, b"pkt2-payload");
         assert_eq!(m2.comment, None);
+        assert_eq!(m2.link_type, Some(1));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_pcapng_multi_idb_and_multi_shb_link_types() {
+        let mut pcapng = Vec::new();
+
+        // Section 1: 4 distinct DLTs (EN10MB=1, NULL=0, RAW=101, LINUX_SLL=113)
+        write_pcapng_shb(&mut pcapng);
+        write_pcapng_idb(&mut pcapng, 1);
+        write_pcapng_idb(&mut pcapng, 0);
+        write_pcapng_idb(&mut pcapng, 101);
+        write_pcapng_idb(&mut pcapng, 113);
+
+        write_pcapng_epb_if(&mut pcapng, 0, 1_700_000_000_000_000, b"s1-eth", None);
+        write_pcapng_epb_if(&mut pcapng, 1, 1_700_000_000_001_000, b"s1-null", None);
+        write_pcapng_epb_if(&mut pcapng, 2, 1_700_000_000_002_000, b"s1-raw", None);
+        write_pcapng_epb_if(&mut pcapng, 3, 1_700_000_000_003_000, b"s1-sll", None);
+        write_pcapng_spb(&mut pcapng, b"s1-spb");
+        write_pcapng_epb_if(&mut pcapng, 99, 1_700_000_000_004_000, b"s1-oob", None);
+
+        // Section 2: SHB resets interface table (if_id 0 becomes RAW=101, if_id 1 becomes SLL2=276)
+        write_pcapng_shb(&mut pcapng);
+        write_pcapng_idb(&mut pcapng, 101);
+        write_pcapng_idb(&mut pcapng, 276);
+
+        write_pcapng_epb_if(&mut pcapng, 0, 1_700_000_001_000_000, b"s2-raw", None);
+        write_pcapng_epb_if(&mut pcapng, 1, 1_700_000_001_001_000, b"s2-sll2", None);
+        write_pcapng_spb(&mut pcapng, b"s2-spb");
+
+        let path = std::env::temp_dir().join(format!(
+            "nethuns_multi_dlt_test_{}.pcapng",
+            std::process::id()
+        ));
+        std::fs::write(&path, &pcapng).unwrap();
+
+        let sock = Sock::create(path.to_str().unwrap(), None, PcapFlags::default()).unwrap();
+
+        let expected: &[(&[u8], Option<u32>)] = &[
+            (b"s1-eth", Some(1)),
+            (b"s1-null", Some(0)),
+            (b"s1-raw", Some(101)),
+            (b"s1-sll", Some(113)),
+            (b"s1-spb", Some(1)),
+            (b"s1-oob", None),
+            (b"s2-raw", Some(101)),
+            (b"s2-sll2", Some(276)),
+            (b"s2-spb", Some(101)),
+        ];
+
+        for &(exp_data, exp_dlt) in expected {
+            let (pkt, meta) = sock.recv().unwrap();
+            assert_eq!(&*pkt, exp_data);
+            assert_eq!(meta.link_type, exp_dlt);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_legacy_pcap_link_type() {
+        for dlt in [1u32, 0u32, 101u32, 113u32] {
+            let mut pcap = Vec::new();
+            // Legacy PCAP global header (24 bytes, little-endian microsecond)
+            pcap.extend_from_slice(&0xA1B2_C3D4u32.to_le_bytes());
+            pcap.extend_from_slice(&2u16.to_le_bytes()); // major
+            pcap.extend_from_slice(&4u16.to_le_bytes()); // minor
+            pcap.extend_from_slice(&0i32.to_le_bytes()); // thiszone
+            pcap.extend_from_slice(&0u32.to_le_bytes()); // sigfigs
+            pcap.extend_from_slice(&65535u32.to_le_bytes()); // snaplen
+            pcap.extend_from_slice(&dlt.to_le_bytes()); // network (DLT)
+
+            let payload = b"legacy-pkt";
+            pcap.extend_from_slice(&1_700_000_000u32.to_le_bytes()); // ts_sec
+            pcap.extend_from_slice(&500u32.to_le_bytes()); // ts_usec
+            pcap.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // caplen
+            pcap.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // origlen
+            pcap.extend_from_slice(payload);
+
+            let path = std::env::temp_dir().join(format!(
+                "nethuns_legacy_dlt_{}_{}.pcap",
+                dlt,
+                std::process::id()
+            ));
+            std::fs::write(&path, &pcap).unwrap();
+
+            let sock = Sock::create(path.to_str().unwrap(), None, PcapFlags::default()).unwrap();
+            let (pkt, meta) = sock.recv().unwrap();
+            assert_eq!(&*pkt, payload);
+            assert_eq!(meta.link_type, Some(dlt));
+
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
