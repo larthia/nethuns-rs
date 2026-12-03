@@ -69,6 +69,7 @@ pub struct Meta {
     pub caplen: u32,
     pub comment: Option<SmolStr>,
     pub link_type: Option<u32>,
+    pub if_id: Option<u32>,
 }
 
 impl Metadata for Meta {
@@ -263,6 +264,7 @@ impl Sock {
                                 caplen,
                                 comment: None,
                                 link_type: offline.legacy_link_type,
+                                if_id: None,
                             };
                             offline.reader.consume(offset);
                             return Ok((copy_len as u32, meta));
@@ -326,6 +328,7 @@ impl Sock {
                                         caplen,
                                         comment,
                                         link_type,
+                                        if_id: Some(packet.if_id),
                                     };
                                     offline.reader.consume(offset);
                                     return Ok((copy_len as u32, meta));
@@ -347,6 +350,7 @@ impl Sock {
                                         caplen,
                                         comment: None,
                                         link_type,
+                                        if_id: None,
                                     };
                                     offline.reader.consume(offset);
                                     return Ok((copy_len as u32, meta));
@@ -418,6 +422,7 @@ impl Socket for Sock {
                             caplen: pkt.header.caplen,
                             comment: None,
                             link_type: *link_type,
+                            if_id: None,
                         };
                         let copy_len = std::cmp::min(pkt.data.len(), slice.len());
                         slice[..copy_len].copy_from_slice(&pkt.data[..copy_len]);
@@ -572,11 +577,13 @@ mod tests {
         assert_eq!(&*p1, b"pkt1-payload");
         assert_eq!(m1.comment.as_deref(), Some("malware:styx-ek"));
         assert_eq!(m1.link_type, Some(1));
+        assert_eq!(m1.if_id, Some(0));
 
         let (p2, m2) = sock.recv().unwrap();
         assert_eq!(&*p2, b"pkt2-payload");
         assert_eq!(m2.comment, None);
         assert_eq!(m2.link_type, Some(1));
+        assert_eq!(m2.if_id, Some(0));
 
         let _ = std::fs::remove_file(&path);
     }
@@ -598,6 +605,7 @@ mod tests {
         write_pcapng_epb_if(&mut pcapng, 3, 1_700_000_000_003_000, b"s1-sll", None);
         write_pcapng_spb(&mut pcapng, b"s1-spb");
         write_pcapng_epb_if(&mut pcapng, 99, 1_700_000_000_004_000, b"s1-oob", None);
+        write_pcapng_epb_if(&mut pcapng, 70_000, 1_700_000_000_005_000, b"s1-u32", None);
 
         // Section 2: SHB resets interface table (if_id 0 becomes RAW=101, if_id 1 becomes SLL2=276)
         write_pcapng_shb(&mut pcapng);
@@ -616,22 +624,24 @@ mod tests {
 
         let sock = Sock::create(path.to_str().unwrap(), None, PcapFlags::default()).unwrap();
 
-        let expected: &[(&[u8], Option<u32>)] = &[
-            (b"s1-eth", Some(1)),
-            (b"s1-null", Some(0)),
-            (b"s1-raw", Some(101)),
-            (b"s1-sll", Some(113)),
-            (b"s1-spb", Some(1)),
-            (b"s1-oob", None),
-            (b"s2-raw", Some(101)),
-            (b"s2-sll2", Some(276)),
-            (b"s2-spb", Some(101)),
+        let expected: &[(&[u8], Option<u32>, Option<u32>)] = &[
+            (b"s1-eth", Some(1), Some(0)),
+            (b"s1-null", Some(0), Some(1)),
+            (b"s1-raw", Some(101), Some(2)),
+            (b"s1-sll", Some(113), Some(3)),
+            (b"s1-spb", Some(1), None),
+            (b"s1-oob", None, Some(99)),
+            (b"s1-u32", None, Some(70_000)),
+            (b"s2-raw", Some(101), Some(0)),
+            (b"s2-sll2", Some(276), Some(1)),
+            (b"s2-spb", Some(101), None),
         ];
 
-        for &(exp_data, exp_dlt) in expected {
+        for &(exp_data, exp_dlt, exp_if_id) in expected {
             let (pkt, meta) = sock.recv().unwrap();
             assert_eq!(&*pkt, exp_data);
             assert_eq!(meta.link_type, exp_dlt);
+            assert_eq!(meta.if_id, exp_if_id);
         }
 
         let _ = std::fs::remove_file(&path);
@@ -668,6 +678,7 @@ mod tests {
             let (pkt, meta) = sock.recv().unwrap();
             assert_eq!(&*pkt, payload);
             assert_eq!(meta.link_type, Some(dlt));
+            assert_eq!(meta.if_id, None);
 
             let _ = std::fs::remove_file(&path);
         }
