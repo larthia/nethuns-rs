@@ -65,6 +65,9 @@ impl FlagsTrait for PcapFlags {}
 #[derive(Clone, Debug)]
 pub struct Meta {
     pub timestamp: libc::timeval,
+    /// Exact packet timestamp in nanoseconds since Unix epoch when available (all offline PCAP
+    /// and PCAPNG blocks); `None` for live `libpcap` captures using microsecond `timeval`.
+    pub timestamp_ns: Option<u64>,
     pub len: u32,
     pub caplen: u32,
     pub comment: Option<SmolStr>,
@@ -157,10 +160,62 @@ impl Context for PcapContext {
 
 /// -------- Socket -------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug)]
+struct NgInterface {
+    link_type: u32,
+    tsresol: u8,
+    tsoffset: i64,
+}
+
+impl Default for NgInterface {
+    fn default() -> Self {
+        Self {
+            link_type: 1,
+            tsresol: 6,
+            tsoffset: 0,
+        }
+    }
+}
+
+/// Converts a 64-bit PCAPNG timestamp (`ticks`) into nanoseconds since Unix epoch according to
+/// the interface's `if_tsresol` and `if_tsoffset` options (IETF PCAPNG Section 4.2).
+#[inline]
+fn pcapng_ticks_to_ns(ticks: u64, tsresol: u8, tsoffset: i64) -> u64 {
+    let ticks_ns: u128 = if (tsresol & 0x80) == 0 {
+        let exp = u32::from(tsresol & 0x7f);
+        if exp <= 9 {
+            let mul = 10u128.pow(9 - exp);
+            u128::from(ticks).saturating_mul(mul)
+        } else {
+            let div = 10u128.pow(exp.min(27) - 9);
+            u128::from(ticks).checked_div(div).unwrap_or(0)
+        }
+    } else {
+        let shift = u32::from(tsresol & 0x7f).min(63);
+        (u128::from(ticks).saturating_mul(1_000_000_000u128)) >> shift
+    };
+
+    let total_ns = if tsoffset >= 0 {
+        ticks_ns.saturating_add((tsoffset as u128).saturating_mul(1_000_000_000u128))
+    } else {
+        ticks_ns.saturating_sub(tsoffset.unsigned_abs() as u128 * 1_000_000_000u128)
+    };
+    u64::try_from(total_ns).unwrap_or(u64::MAX)
+}
+
+#[inline]
+fn ns_to_timeval(ts_ns: u64) -> libc::timeval {
+    libc::timeval {
+        tv_sec: (ts_ns / 1_000_000_000) as libc::time_t,
+        tv_usec: ((ts_ns % 1_000_000_000) / 1_000) as libc::suseconds_t,
+    }
+}
+
 struct OfflineReader {
     reader: Box<dyn PcapReaderIterator + Send>,
     legacy_link_type: Option<u32>,
-    ng_interfaces: Vec<u32>,
+    legacy_nano_precision: bool,
+    ng_interfaces: Vec<NgInterface>,
 }
 
 enum PcapInner {
@@ -204,6 +259,7 @@ impl Sock {
             PcapInner::Offline(OfflineReader {
                 reader,
                 legacy_link_type: None,
+                legacy_nano_precision: false,
                 ng_interfaces: Vec::new(),
             })
         } else {
@@ -255,11 +311,18 @@ impl Sock {
                             let copy_len = std::cmp::min(caplen as usize, buffer.len());
                             buffer[..copy_len].copy_from_slice(&packet.data[..copy_len]);
 
+                            let secs = u64::from(packet.ts_sec);
+                            let sub = u64::from(packet.ts_usec);
+                            let ts_ns = if offline.legacy_nano_precision {
+                                secs.saturating_mul(1_000_000_000).saturating_add(sub)
+                            } else {
+                                secs.saturating_mul(1_000_000_000)
+                                    .saturating_add(sub.saturating_mul(1_000))
+                            };
+
                             let meta = Meta {
-                                timestamp: libc::timeval {
-                                    tv_sec: packet.ts_sec as libc::time_t,
-                                    tv_usec: packet.ts_usec as libc::suseconds_t,
-                                },
+                                timestamp: ns_to_timeval(ts_ns),
+                                timestamp_ns: Some(ts_ns),
                                 len,
                                 caplen,
                                 comment: None,
@@ -277,7 +340,11 @@ impl Sock {
                                     continue;
                                 }
                                 pcap_parser::Block::InterfaceDescription(idb) => {
-                                    offline.ng_interfaces.push(idb.linktype.0 as u32);
+                                    offline.ng_interfaces.push(NgInterface {
+                                        link_type: idb.linktype.0 as u32,
+                                        tsresol: idb.if_tsresol,
+                                        tsoffset: idb.if_tsoffset,
+                                    });
                                     offline.reader.consume(offset);
                                     continue;
                                 }
@@ -287,25 +354,16 @@ impl Sock {
                                     let copy_len = std::cmp::min(caplen as usize, buffer.len());
                                     buffer[..copy_len].copy_from_slice(&packet.data[..copy_len]);
 
-                                    let raw_ts = (packet.ts_high as u64) << 32 | (packet.ts_low as u64);
-
-                                    // Try to determine if timestamp is microseconds or nanoseconds.
-                                    // Modern timestamps (e.g. 2024) in microseconds are ~1.7e15
-                                    // In nanoseconds they are ~1.7e18
-                                    // We use a threshold of 1e16 to distinguish.
-                                    let (tv_sec, tv_usec) = if raw_ts < 10_000_000_000_000_000 {
-                                        // Microseconds
-                                        (
-                                            (raw_ts / 1_000_000) as libc::time_t,
-                                            (raw_ts % 1_000_000) as libc::suseconds_t,
-                                        )
-                                    } else {
-                                        // Nanoseconds
-                                        (
-                                            (raw_ts / 1_000_000_000) as libc::time_t,
-                                            ((raw_ts % 1_000_000_000) / 1000) as libc::suseconds_t,
-                                        )
-                                    };
+                                    let raw_ts =
+                                        (packet.ts_high as u64) << 32 | (packet.ts_low as u64);
+                                    let iface = offline
+                                        .ng_interfaces
+                                        .get(packet.if_id as usize)
+                                        .copied();
+                                    let (tsresol, tsoffset) = iface
+                                        .map(|i| (i.tsresol, i.tsoffset))
+                                        .unwrap_or((6, 0));
+                                    let ts_ns = pcapng_ticks_to_ns(raw_ts, tsresol, tsoffset);
 
                                     let comment = packet
                                         .options
@@ -316,14 +374,11 @@ impl Sock {
                                         .filter(|s| !s.is_empty())
                                         .map(SmolStr::new);
 
-                                    let link_type =
-                                        offline.ng_interfaces.get(packet.if_id as usize).copied();
+                                    let link_type = iface.map(|i| i.link_type);
 
                                     let meta = Meta {
-                                        timestamp: libc::timeval {
-                                            tv_sec,
-                                            tv_usec,
-                                        },
+                                        timestamp: ns_to_timeval(ts_ns),
+                                        timestamp_ns: Some(ts_ns),
                                         len,
                                         caplen,
                                         comment,
@@ -339,13 +394,15 @@ impl Sock {
                                     let copy_len = std::cmp::min(caplen as usize, buffer.len());
                                     buffer[..copy_len].copy_from_slice(&packet.data[..copy_len]);
 
-                                    let link_type = offline.ng_interfaces.first().copied();
+                                    let link_type =
+                                        offline.ng_interfaces.first().map(|i| i.link_type);
 
                                     let meta = Meta {
                                         timestamp: libc::timeval {
                                             tv_sec: 0,
                                             tv_usec: 0,
                                         },
+                                        timestamp_ns: Some(0),
                                         len,
                                         caplen,
                                         comment: None,
@@ -364,6 +421,7 @@ impl Sock {
                         }
                         PcapBlockOwned::LegacyHeader(hdr) => {
                             offline.legacy_link_type = u32::try_from(hdr.network.0).ok();
+                            offline.legacy_nano_precision = hdr.is_nanosecond_precision();
                             offline.reader.consume(offset);
                             continue;
                         }
@@ -418,6 +476,7 @@ impl Socket for Sock {
                     Ok(pkt) => {
                         let meta = Meta {
                             timestamp: pkt.header.ts,
+                            timestamp_ns: None,
                             len: pkt.header.len,
                             caplen: pkt.header.caplen,
                             comment: None,
@@ -679,8 +738,137 @@ mod tests {
             assert_eq!(&*pkt, payload);
             assert_eq!(meta.link_type, Some(dlt));
             assert_eq!(meta.if_id, None);
+            assert_eq!(meta.timestamp.tv_sec, 1_700_000_000);
+            assert_eq!(meta.timestamp.tv_usec, 500);
+            assert_eq!(meta.timestamp_ns, Some(1_700_000_000_000_500_000));
 
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    fn write_pcapng_idb_with_ts(
+        buf: &mut Vec<u8>,
+        link_type: u16,
+        tsresol: Option<u8>,
+        tsoffset: Option<i64>,
+    ) {
+        let mut opts = Vec::new();
+        if let Some(r) = tsresol {
+            opts.extend_from_slice(&9u16.to_le_bytes()); // if_tsresol = 9
+            opts.extend_from_slice(&1u16.to_le_bytes());
+            opts.extend_from_slice(&[r, 0, 0, 0]);
+        }
+        if let Some(off) = tsoffset {
+            opts.extend_from_slice(&14u16.to_le_bytes()); // if_tsoffset = 14
+            opts.extend_from_slice(&8u16.to_le_bytes());
+            opts.extend_from_slice(&off.to_le_bytes());
+        }
+        if !opts.is_empty() {
+            opts.extend_from_slice(&0u16.to_le_bytes()); // opt_endofopt
+            opts.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let block_len = (20 + opts.len()) as u32;
+        buf.extend_from_slice(&0x0000_0001u32.to_le_bytes());
+        buf.extend_from_slice(&block_len.to_le_bytes());
+        buf.extend_from_slice(&link_type.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&65535u32.to_le_bytes());
+        buf.extend_from_slice(&opts);
+        buf.extend_from_slice(&block_len.to_le_bytes());
+    }
+
+    #[test]
+    fn test_pcapng_if_tsresol_and_tsoffset_including_epoch1970_nanos() {
+        let mut pcapng = Vec::new();
+        write_pcapng_shb(&mut pcapng);
+        // if_id 0: if_tsresol = 9 (nanoseconds)
+        write_pcapng_idb_with_ts(&mut pcapng, 1, Some(9), None);
+        // if_id 1: default if_tsresol (omitted -> 6, microseconds)
+        write_pcapng_idb_with_ts(&mut pcapng, 1, None, None);
+        // if_id 2: if_tsresol = 3 (milliseconds) + if_tsoffset = 1_000_000
+        write_pcapng_idb_with_ts(&mut pcapng, 1, Some(3), Some(1_000_000));
+        // if_id 3: binary if_tsresol = 0x80 | 10 (2^-10 s = 1/1024 s)
+        write_pcapng_idb_with_ts(&mut pcapng, 1, Some(0x80 | 10), None);
+
+        // Regression for epoch-1970 nanosecond captures (< 10^16 ticks: 1970-02-06 = 3_117_679.644949000s)
+        write_pcapng_epb_if(&mut pcapng, 0, 3_117_679_644_949_000, b"ns-1970", None);
+        // Modern nanosecond timestamp with sub-microsecond precision (.123456789s)
+        write_pcapng_epb_if(&mut pcapng, 0, 1_700_000_000_123_456_789, b"ns-2023", None);
+        // Microsecond default interface
+        write_pcapng_epb_if(&mut pcapng, 1, 42_500_000, b"us-1970", None);
+        // Millisecond + tsoffset interface: 2_500 ms + 1_000_000 s = 1_000_002.500 s
+        write_pcapng_epb_if(&mut pcapng, 2, 2_500, b"ms-offset", None);
+        // Binary 2^-10 s interface: 1536 ticks = 1.5 s
+        write_pcapng_epb_if(&mut pcapng, 3, 1536, b"bin-1024", None);
+
+        let path = std::env::temp_dir().join(format!(
+            "nethuns_tsresol_test_{}.pcapng",
+            std::process::id()
+        ));
+        std::fs::write(&path, &pcapng).unwrap();
+
+        let sock = Sock::create(path.to_str().unwrap(), None, PcapFlags::default()).unwrap();
+
+        let (_, m0) = sock.recv().unwrap();
+        assert_eq!(m0.timestamp_ns, Some(3_117_679_644_949_000));
+        assert_eq!(m0.timestamp.tv_sec, 3_117_679);
+        assert_eq!(m0.timestamp.tv_usec, 644_949);
+
+        let (_, m1) = sock.recv().unwrap();
+        assert_eq!(m1.timestamp_ns, Some(1_700_000_000_123_456_789));
+        assert_eq!(m1.timestamp.tv_sec, 1_700_000_000);
+        assert_eq!(m1.timestamp.tv_usec, 123_456);
+
+        let (_, m2) = sock.recv().unwrap();
+        assert_eq!(m2.timestamp_ns, Some(42_500_000_000));
+        assert_eq!(m2.timestamp.tv_sec, 42);
+        assert_eq!(m2.timestamp.tv_usec, 500_000);
+
+        let (_, m3) = sock.recv().unwrap();
+        assert_eq!(m3.timestamp_ns, Some(1_000_002_500_000_000));
+        assert_eq!(m3.timestamp.tv_sec, 1_000_002);
+        assert_eq!(m3.timestamp.tv_usec, 500_000);
+
+        let (_, m4) = sock.recv().unwrap();
+        assert_eq!(m4.timestamp_ns, Some(1_500_000_000));
+        assert_eq!(m4.timestamp.tv_sec, 1);
+        assert_eq!(m4.timestamp.tv_usec, 500_000);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_legacy_nanosecond_pcap_precision() {
+        let mut pcap = Vec::new();
+        // Legacy nanosecond PCAP magic (0xA1B2_3C4D)
+        pcap.extend_from_slice(&0xA1B2_3C4Du32.to_le_bytes());
+        pcap.extend_from_slice(&2u16.to_le_bytes());
+        pcap.extend_from_slice(&4u16.to_le_bytes());
+        pcap.extend_from_slice(&0i32.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        pcap.extend_from_slice(&1u32.to_le_bytes());
+
+        let payload = b"nano-legacy";
+        // Sub-millisecond fractional nanoseconds (500 ns)
+        pcap.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        pcap.extend_from_slice(&500u32.to_le_bytes());
+        pcap.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        pcap.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        pcap.extend_from_slice(payload);
+
+        let path = std::env::temp_dir().join(format!(
+            "nethuns_legacy_nano_{}.pcap",
+            std::process::id()
+        ));
+        std::fs::write(&path, &pcap).unwrap();
+
+        let sock = Sock::create(path.to_str().unwrap(), None, PcapFlags::default()).unwrap();
+        let (_, meta) = sock.recv().unwrap();
+        assert_eq!(meta.timestamp_ns, Some(1_700_000_000_000_000_500));
+        assert_eq!(meta.timestamp.tv_sec, 1_700_000_000);
+        assert_eq!(meta.timestamp.tv_usec, 0);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
